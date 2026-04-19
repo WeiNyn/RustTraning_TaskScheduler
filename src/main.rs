@@ -1,11 +1,11 @@
 use std::{
-    arch::aarch64::vdups_lane_u32,
     marker::PhantomData,
     sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
         Arc, Mutex,
-        mpsc::{self, Receiver, RecvError, RecvTimeoutError, Sender},
     },
-    thread::{JoinHandle, sleep, sleep_ms, spawn},
+    thread::{spawn, JoinHandle},
     time::Duration,
 };
 use thiserror::Error;
@@ -13,6 +13,8 @@ struct Pending;
 struct Running;
 struct Completed;
 struct Failed;
+
+static TASK_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Error, Debug)]
 pub enum SchedulerError {
@@ -79,9 +81,9 @@ struct WorkItem<R: Send + 'static> {
 impl<R: Send + 'static> WorkItem<R> {
     pub fn new(name: String, work: Box<dyn FnOnce() -> Result<R, String> + Send>) -> Self {
         Self {
-            id: TaskId(0),
-            name: name,
-            work: work,
+            id: TaskId(TASK_ID_COUNTER.fetch_add(1, Ordering::SeqCst)),
+            name,
+            work,
         }
     }
 }
@@ -89,7 +91,7 @@ impl<R: Send + 'static> WorkItem<R> {
 struct Scheduler<R: Send + 'static> {
     sender: Option<mpsc::Sender<WorkItem<R>>>,
     results: mpsc::Receiver<TaskResult<R>>,
-    num_workers: usize,
+    workers: Vec<JoinHandle<()>>,
 }
 
 struct TaskResult<R> {
@@ -103,46 +105,46 @@ impl<R: Send + 'static> Scheduler<R> {
         let (submit_tx, submit_rx) = mpsc::channel();
         let (result_tx, result_rx) = mpsc::channel();
 
-        let move_submit_rx = Arc::new(Mutex::new(submit_rx));
+        let submit_rx = Arc::new(Mutex::new(submit_rx));
 
-        let _ = (0..num_workers)
+        let workers: Vec<_> = (0..num_workers)
             .map(|_| {
-                let move_submit_rx = move_submit_rx.clone();
+                let submit_rx = Arc::clone(&submit_rx);
                 let result_tx = result_tx.clone();
-                spawn(move || Self::worker(move_submit_rx.clone(), result_tx.clone()))
+                spawn(move || Self::worker(submit_rx, result_tx))
             })
-            .collect::<Vec<_>>();
+            .collect();
 
         Self {
             sender: Some(submit_tx),
             results: result_rx,
-            num_workers: num_workers,
+            workers,
         }
     }
 
     pub fn submit(&self, item: WorkItem<R>) -> Result<TaskId, SchedulerError> {
-        let sender = self.sender.clone().unwrap();
         let id = item.id;
-        match sender.send(item) {
-            Ok(_) => Ok(id),
-            Err(_) => Err(SchedulerError::ShutDown),
+        match self.sender.as_ref() {
+            Some(sender) => match sender.send(item) {
+                Ok(_) => Ok(id),
+                Err(_) => Err(SchedulerError::ShutDown),
+            },
+            None => Err(SchedulerError::ShutDown),
         }
     }
 
     pub fn shutdown(self) -> Vec<TaskResult<R>> {
         drop(self.sender);
 
+        // Wait for all workers to finish
+        for worker in self.workers {
+            let _ = worker.join();
+        }
+
+        // Collect all remaining results
         let mut results = Vec::new();
-        loop {
-            match self.results.try_recv() {
-                Ok(r) => results.push(r),
-                Err(e) => match e {
-                    mpsc::TryRecvError::Empty => sleep(Duration::from_millis(500)),
-                    mpsc::TryRecvError::Disconnected => {
-                        break;
-                    }
-                },
-            }
+        while let Ok(r) = self.results.recv() {
+            results.push(r);
         }
 
         results
@@ -153,8 +155,12 @@ impl<R: Send + 'static> Scheduler<R> {
         result_sender: Sender<TaskResult<R>>,
     ) {
         loop {
-            let task_receiver = task_receiver.lock().unwrap();
-            match task_receiver.recv_timeout(Duration::from_millis(500)) {
+            let work_item = {
+                let rx = task_receiver.lock().unwrap();
+                rx.recv_timeout(Duration::from_millis(100))
+            };
+
+            match work_item {
                 Ok(work_item) => {
                     let result = (work_item.work)();
 
@@ -164,19 +170,113 @@ impl<R: Send + 'static> Scheduler<R> {
                         outcome: result,
                     });
                 }
-                Err(e) => match e {
-                    RecvTimeoutError::Timeout => {
-                        sleep(Duration::from_millis(500));
-                    }
-                    RecvTimeoutError::Disconnected => {
-                        break;
-                    }
-                },
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
             }
         }
     }
 }
 
 fn main() {
-    println!("Hello, world!");
+    println!("=== Task Scheduler Test ===\n");
+
+    // Create a scheduler with 3 worker threads
+    let scheduler: Scheduler<i32> = Scheduler::new(3);
+    println!("Created scheduler with 3 workers\n");
+
+    // Submit 5 tasks with different behaviors
+    let tasks = vec![
+        (
+            "task_fast_success",
+            Box::new(|| Ok(42)) as Box<dyn FnOnce() -> Result<i32, String> + Send>,
+        ),
+        (
+            "task_slow_success",
+            Box::new(|| {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                Ok(100)
+            }),
+        ),
+        ("task_another_fast", Box::new(|| Ok(200))),
+        (
+            "task_will_fail",
+            Box::new(|| Err("Intentional failure".to_string())),
+        ),
+        (
+            "task_final",
+            Box::new(|| {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                Ok(999)
+            }),
+        ),
+    ];
+
+    println!("Submitting {} tasks...", tasks.len());
+    let start_time = std::time::Instant::now();
+
+    let mut task_ids = Vec::new();
+    for (name, work) in tasks {
+        let item = WorkItem::new(name.to_string(), work);
+        match scheduler.submit(item) {
+            Ok(returned_id) => {
+                println!("  Submitted '{}' with ID {:?}", name, returned_id);
+                task_ids.push(returned_id);
+            }
+            Err(e) => {
+                println!("  Failed to submit '{}': {}", name, e);
+            }
+        }
+    }
+
+    println!("\nAll tasks submitted. Shutting down and waiting for completion...\n");
+
+    // Shutdown and collect results
+    let results = scheduler.shutdown();
+    let elapsed = start_time.elapsed();
+
+    println!("\n=== Results ===");
+    println!("Total time: {:.2?}", elapsed);
+    println!("Tasks completed: {}\n", results.len());
+
+    // Analyze results
+    let mut succeeded = 0;
+    let mut failed = 0;
+
+    for result in &results {
+        match &result.outcome {
+            Ok(val) => {
+                println!("  ✓ '{}' (ID: {:?}) = {}", result.name, result.id, val);
+                succeeded += 1;
+            }
+            Err(e) => {
+                println!("  ✗ '{}' (ID: {:?}) failed: {}", result.name, result.id, e);
+                failed += 1;
+            }
+        }
+    }
+
+    println!("\n=== Summary ===");
+    println!("  Submitted: {}", task_ids.len());
+    println!("  Succeeded: {}", succeeded);
+    println!("  Failed: {}", failed);
+    println!("  Total returned: {}", results.len());
+
+    // Verify all submitted tasks were returned
+    if results.len() == task_ids.len() {
+        println!("\n✅ All tasks completed and returned!");
+    } else {
+        println!(
+            "\n⚠️  Mismatch: submitted {} but got {} results",
+            task_ids.len(),
+            results.len()
+        );
+    }
+
+    // Check that tasks ran concurrently (total time should be less than sequential)
+    // Sequential would be ~800ms, concurrent should be ~500ms (limited by slowest task)
+    if elapsed.as_millis() < 700 {
+        println!("✅ Tasks appear to have run concurrently (time < 700ms)");
+    } else {
+        println!("⚠️  Tasks may not have run concurrently (time >= 700ms)");
+    }
 }
